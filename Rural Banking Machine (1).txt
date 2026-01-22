@@ -1,0 +1,1592 @@
+#ifdef __USE_CMSIS
+#include "LPC17xx.h"
+#endif
+
+#include "board.h"
+#include "config.h"
+
+#include "gpio.h"
+#include "timer0_delay.h"
+#include "timer1_int.h"
+#include "pwm.h"
+#include "uart.h"
+#include "suart.h"			// thermal printer
+
+#include "gps.h"			// gps
+#include "gsm_sim300.h"		// gsm
+#include "r305.h"			// fingerprint
+#include "24lc02.h"			// eeprom
+
+#include "drawing.h"		// QVGA display
+#include "ads7843.h"		// Touch screen
+#include "colors.h"			// color blending, color dimming, rgb conversions
+#include "alphanumeric.h"	// alphanumeric keypad
+#include "my_colors.h"
+
+#include "ssp.h"
+#include "diskio.h"			// microSD card
+
+#include "vcom.h"			// usb
+#include "ff.h"				// fat32
+
+#include "integer.h"
+
+#include <C:/nxp/LPCXpresso_5.2.4_2122/lpcxpresso/Tools/arm-none-eabi/include/redlib/string.h>
+#include <C:/nxp/LPCXpresso_5.2.4_2122/lpcxpresso/Tools/arm-none-eabi/include/redlib/stdlib.h>
+
+#include <C:/nxp/LPCXpresso_5.2.4_2122/lpcxpresso/Tools/arm-none-eabi/include/cr_section_macros.h>
+#include <C:/nxp/LPCXpresso_5.2.4_2122/lpcxpresso/Tools/arm-none-eabi/include/NXP/crp.h>
+__CRP const unsigned int CRP_WORD = CRP_NO_CRP;
+
+#if CONSOLE_PRINT
+#include <C:/nxp/LPCXpresso_5.2.4_2122/lpcxpresso/Tools/arm-none-eabi/include/redlib/stdio.h>
+#endif
+
+/*--------------------------------------------*/
+
+const uint8_t bank_server_no[] = "9791010426";	// embsys
+
+/*--------------------------------------------*/
+
+/*
+ * maximum upto 255 (change in code needed to go beyond this)
+ * the user can record above this limit but it will
+ * wound up and starts to overwrite the previous templates
+ */
+/*
+ * Note: ID number 0 is always allocated for the BC person
+ * total number of user fingerprint that can be stored is always
+ * one less than FINGER_DATABASE_SIZE_MAX
+ */
+#define FINGER_DATABASE_SIZE_MAX	3
+
+/* withdrawal and deposit limit */
+#define CASH_LIMIT	10000
+
+#define TP_DELAY	100
+
+/*--------------------------------------------*/
+
+typedef struct _GPS_LOCATION {
+    uint32_t lat;
+    uint32_t lon;
+} GPS_LOCATION;
+
+/*--------------------------------------------*/
+
+enum __SERIAL_PORTS_USED_ {
+	GSM_PORT =	UART2,
+	R305_PORT = UART3,
+	TP_PORT = SUART0
+};
+
+enum __TIMEOUT_ {
+	SCREEN_LOCK_TIMEOUT = 5
+};
+
+enum __BIT_STATE_ {
+	OFF,
+	ON
+};
+
+enum __PROJECT_STATE_ {
+	STATE_0,	// record card details
+	STATE_1,	// home screen
+	STATE_2,	// receive transaction details
+	STATE_3,	// begin time limit
+	STATE_4,	// run distance limit
+	STATE_5,	// show customer info
+	STATE_6,	// fingerprint verification
+	STATE_7,	// smartcard verification
+	STATE_8,	// money transaction
+	STATE_9,	// print transaction
+	STATE_10	// usb logger
+};
+
+
+enum __CASH_TYPE_ {
+	WITHDRAWAL = 0,
+	DEPOSIT
+};
+
+uint8_t state = STATE_0;
+
+/*--------------------------------------------*/
+
+static struct __MODE_BITFIELDS_ {
+
+	uint32_t config		:1;
+	uint32_t outdoor	:1;
+	uint32_t offline	:1;
+	uint32_t viewlog	:1;
+} mode;
+
+/*--------------------------------------------*/
+
+#define small_font		verdana9ptFontInfo
+#define big_font 		verdana14ptFontInfo
+#define bigbold_font 	verdanabold14ptFontInfo
+#define normal_font		bitstreamVeraSansMonoBold11ptFontInfo
+
+/*--------------------------------------------*/
+
+#define eep_write(addr, data)	i2c_eeprom_24lc02_byte_write((addr), (data));
+#define eep_read(addr)			i2c_eeprom_24lc02_byte_read((addr));
+#define eep_putc(addr, data)	eep_write((addr), (data))
+
+/*--------------------------------------------*/
+
+DSTATUS status; // disk initialize status (must be 0 after a successful initialization)
+
+void SysTick_Handler(void) {
+    disk_timerproc();	// this function must be called every 10 ms
+}
+/*--------------------------------------------*/
+
+char ack_sms[128];
+char transaction_id_buf[2];
+char rx_name_buf[20], rx_id_buf[2], rx_otp_buf[20], rx_acc_bal_buf[12];
+char card_name_buf[20], card_id_buf[2];
+char time_buf[12], line_buf[64];
+char cnt_buf[16];
+uint32_t line_cnt = 0;
+
+uint32_t account_balance;
+uint32_t offline_customer;
+
+/*--------------------------------------------*/
+#define CMD_SIZE 	24
+
+static FATFS Fatfs[1];
+
+uint8_t cmd_str[CMD_SIZE];
+uint8_t new_cmd = 0;
+
+/*-------------------------------------------------*/
+
+static void init_usb(uint32_t baud) {
+	/* wait USB cable to be plugged */
+	LED0_On();
+	VCOM_Init(baud);
+	LED0_Off();
+}
+/*--------------------------------------------*/
+
+static __INLINE void buzzer_on(void) {
+	GPIO1_SetBit(1 << 31);
+}
+/*-------------------------------------------------*/
+
+static __INLINE void buzzer_off(void) {
+	GPIO1_ClrBit(1 << 31);
+}
+/*-------------------------------------------------*/
+
+static void buzzer_init(void) {
+	GPIO1_SetDir((1 << 31), GPIO_OUT);
+	buzzer_off();
+}
+/*-------------------------------------------------*/
+
+static void buzzer_blip(void) {
+	buzzer_on();
+	delayMs(0, 50);
+	buzzer_off();
+}
+/*-------------------------------------------------*/
+
+static void get_time(void) {
+	uint8_t hr_val, min_val, sec_val;
+	char hr_buf[3], min_buf[3], sec_buf[3];
+
+	hr_val = curr.hr;
+	min_val = curr.min;
+	sec_val = curr.sec;
+
+	memset(time_buf, '\0', sizeof(time_buf));
+	memset(hr_buf, '\0', sizeof(hr_buf));
+	memset(min_buf, '\0', sizeof(min_buf));
+	memset(sec_buf, '\0', sizeof(sec_buf));
+
+	itoa((unsigned int) hr_val, hr_buf, 10);
+	itoa((unsigned int) min_val, min_buf, 10);
+	itoa((unsigned int) sec_val, sec_buf, 10);
+
+	strcpy(time_buf, (const char *) hr_buf);
+	strcat(time_buf, (const char *) ":");
+	strcat(time_buf, (const char *) min_buf);
+	strcat(time_buf, (const char *) ":");
+	strcat(time_buf, (const char *) sec_buf);
+}
+/*---------------------------------------------*/
+
+static void peripheral_init(void) {
+
+	/* Initialize Buzzer */
+	buzzer_init();
+
+
+	/* Initialize TFT and Touch screen */
+	delayMs(0, 100);
+
+	itdb02_lcdInit(TFT_LCD_CON_S6D1121);
+	ads7843_init(TFT_24_S6D1121_TSV1);
+
+
+	/* Initialize microSD Card */
+	deselect_spi_slaves();
+	SysTick_Config(SystemCoreClock / 100);	// 10ms tick
+	delayMs(0, 500);
+	status = disk_initialize(0);
+
+
+	/* Initialize Fingerprint Module */
+	r305_init(R305_PORT);
+
+
+	/* Initialize GSM Modem */
+	gsm_init(GSM_PORT);
+
+
+	/* Initialize GSM Modem */
+	gps_init(9600);
+
+
+	/* Initialize Thermal Printer */
+	suart_init(TP_PORT, 9600);
+
+
+	/* Initialize TIMER1 interrupt */
+	init_interrupt_timer(1, TIME_INTERVAL);
+
+}
+/*--------------------------------------------*/
+
+static void render_screenlock_wallpaper(void) {
+	drawBitmapImage(0, 0, "lock1.bmp");
+}
+/*--------------------------------------------*/
+
+static void render_screen_lock(void) {
+
+	render_screenlock_wallpaper();
+
+	drawCircleFilled(120, 160, 18, COLOR_WHITE);
+	drawCircleFilled(120, 160, 12, COLOR_GOLD_1);
+
+	drawCircleFilled(120, 80, 18, COLOR_WHITE);
+	drawCircleFilled(120, 80, 12, COLOR_GOLD_1);
+
+	drawCircleFilled(120, 240, 18, COLOR_WHITE);
+	drawCircleFilled(120, 240, 12, COLOR_GOLD_1);
+
+	drawCircleFilled(45, 160, 18, COLOR_WHITE);
+	drawCircleFilled(45, 160, 12, COLOR_GOLD_1);
+
+	drawCircleFilled(45, 80, 18, COLOR_WHITE);
+	drawCircleFilled(45, 80, 12, COLOR_GOLD_1);
+
+	drawCircleFilled(45, 240, 18, COLOR_WHITE);
+	drawCircleFilled(45, 240, 12, COLOR_GOLD_1);
+
+	drawCircleFilled(195, 160, 18, COLOR_WHITE);
+	drawCircleFilled(195, 160, 12, COLOR_GOLD_1);
+
+	drawCircleFilled(195, 80, 18, COLOR_WHITE);
+	drawCircleFilled(195, 80, 12, COLOR_GOLD_1);
+
+	drawCircleFilled(195, 240, 18, COLOR_WHITE);
+	drawCircleFilled(195, 240, 12, COLOR_GOLD_1);
+}
+/*--------------------------------------------*/
+
+static void screen_lock(void) {
+	const uint16_t password_val[5][2] = {
+			{43, 85},
+			{43, 168},
+			{43, 247},
+			{124, 247},
+			{207, 247}
+	};
+
+RENDER_SCREEN:
+	render_screen_lock();
+
+	uint8_t touched = 0, password_check = 0, i = 0;
+	do {
+		if (!ads7843_penirq_read()) {
+
+			touched = 1;
+			ads7843_read_xy();
+			drawCircleFilled(touch.x, touch.y, 4, COLOR_RED);
+
+			if ((touch.x > (password_val[i][0] - 15)) && (touch.x < (password_val[i][0] + 15)) &&
+				(touch.y > (password_val[i][1] - 15)) && (touch.y < (password_val[i][1] + 15))) {
+
+				i++;
+				if (i == 5)
+					password_check = 1;
+
+			}
+		} else {
+			if (touched && (i < 5)) {
+				goto RENDER_SCREEN;
+			}
+		}
+
+	} while (!password_check);
+}
+/*--------------------------------------------*/
+/*
+ * parameter: path -> file name (example = /log.txt or log.txt
+ */
+uint8_t file_create(char * path, char file_permissions) {
+
+    FIL ftxt;    					    /* file object */
+    FRESULT res;         				/* FatFs function common result code */
+
+    /* Register work area for each volume (Always succeeds regardless of disk status) */
+    res = f_mount(0, &Fatfs[0]);
+    if (res != FR_OK) {
+    	return 0;
+    }
+
+    /* Create destination file on the drive 0 */
+    res = f_open(&ftxt, path, file_permissions);
+    if (res != FR_OK) {
+    	return 0;
+    }
+
+    /* Close open file */
+    f_close(&ftxt);
+
+    /* Unregister work area prior to discard it */
+    f_mount(0, 0);
+
+    return 1;
+}
+/*---------------------------------------------*/
+
+uint8_t file_record(char * buf, uint32_t buf_size, char * path, char seek_cnt) {
+
+    FIL ftxt;    					    /* file object */
+    FRESULT res;         				/* FatFs function common result code */
+    UINT bytestowrite, byteswritten;	/* File read/write count */
+
+    /* Register work area for each volume (Always succeeds regardless of disk status) */
+    res = f_mount(0, &Fatfs[0]);
+    if (res != FR_OK) {
+    	return 0;
+    }
+
+    /* Create destination file on the drive 0 */
+    res = f_open(&ftxt, path, FA_WRITE | FA_OPEN_EXISTING);
+    if (res != FR_OK) {
+    	return 0;
+    }
+
+    if (seek_cnt == 0) {
+		res = f_lseek(&ftxt, 0); /* seek to the beginning of the file */
+
+    } else if (seek_cnt == 1) {
+		res = f_lseek(&ftxt, ftxt.fsize); /* seek to the end of the file */
+    }
+    if (res != FR_OK) {
+    	return 0;
+    }
+
+    /* write the string in the new line */
+    bytestowrite = buf_size;
+    res = f_write(&ftxt, buf, bytestowrite, &byteswritten);
+    if (res || byteswritten < bytestowrite) {
+    	return 0;
+    }
+
+    /* write newline and carriage return */
+    bytestowrite = 2;
+    res = f_write(&ftxt, "\r\n", bytestowrite, &byteswritten);
+    if (res || byteswritten < bytestowrite) {
+    	return 0;
+    }
+
+    /* Close open file */
+    f_close(&ftxt);
+
+    /* Unregister work area prior to discard it */
+    f_mount(0, 0);
+
+    return 1;
+}
+/*---------------------------------------------*/
+
+uint8_t file_retrieve(char * buf, uint32_t buf_size, char * path, DWORD seek_cnt) {
+
+    FIL ftxt;    					    /* file object */
+    FRESULT res;         				/* FatFs function common result code */
+    UINT bytestoread, bytesRead;		/* File read/write count */
+
+
+    /* Register work area for each volume (Always succeeds regardless of disk status) */
+    res = f_mount(0, &Fatfs[0]);
+    if (res != FR_OK) {
+    	return 0;
+    }
+
+    /* Open destination file on drive 0 */
+    res = f_open(&ftxt, path, FA_READ | FA_OPEN_EXISTING);
+    if (res != FR_OK) {
+    	return 0;
+    }
+
+	res = f_lseek(&ftxt, seek_cnt); /* seek to the specified location of the file */
+    if (res != FR_OK) {
+    	return 0;
+    }
+
+    bytestoread = buf_size;
+
+    res = f_read(&ftxt, buf, bytestoread, &bytesRead);
+    if (res || bytesRead == 0) {
+      return 0;
+    }
+
+    /* Close open file */
+    f_close(&ftxt);
+
+    /* Unregister work area prior to discard it */
+    f_mount(0, 0);
+
+    return 1;
+}
+/*---------------------------------------------*/
+
+static void retrieve_log_file(void) {
+	uint32_t i, seek_cnt;
+	char line_buf[64];
+	char cnt_buf[16];
+
+	file_retrieve(cnt_buf, 16, "cnt.txt", 0);
+	uint32_t total_record_cnt = (uint32_t) atoi((const char *) cnt_buf);
+
+	for (i = 0; i < total_record_cnt; ++i) {
+		seek_cnt = i * (64 + 2);		// 64 + 2
+		memset(line_buf, '\0', 64);
+
+		file_retrieve(line_buf, 64, "log.txt", seek_cnt);
+		VCOM_Send((uint8_t *) line_buf, 64);
+		VCOM_Send((uint8_t *) "\r\n", 2);
+	}
+}
+/*-------------------------------------------------*/
+
+static uint32_t cmd_response(void) {
+	uint32_t cmd_success = 0;
+
+	if (new_cmd) {
+		if (strcmp((const char *) cmd_str, "Retrieve Log") == 0) {
+			cmd_success = 1;
+		} else if (strcmp((const char *) cmd_str, "Exit") == 0) {
+			cmd_success = 2;
+		}
+		new_cmd = 0;
+	}
+	return cmd_success;
+}
+/*-------------------------------------------------*/
+
+static void display_command_list(void) {
+	VCOM_Send((uint8_t *) "\r\nRuralbank LOG\r\n", 17);
+	VCOM_Send((uint8_t *) "  COMMANDS  \r\n\r\n", 16);
+	VCOM_Send((uint8_t *) "Retrieve Log\r\n", 14);
+}
+/*-------------------------------------------------*/
+
+static void usb_control(void) {
+	static uint8_t usb_str[CMD_SIZE];
+	static uint8_t us_index = 0;
+
+	drawFill(COLOR_BACKGROUND_DEFAULT);
+	drawString_Big(10, 10, COLOR_BLACK, &big_font, " USB VCOM FILE LOG");
+	drawString_Big(10, 40, COLOR_BLACK, &big_font, "  Insert USB cable");
+
+	init_usb(115200);
+
+	drawFill(COLOR_BACKGROUND_DEFAULT);
+	drawString_Big(10, 10, COLOR_BLACK, &big_font, " USB VCOM FILE LOG");
+
+
+	delayMs(0, 10000);
+	display_command_list();
+
+	uint32_t cmd_received = 0;
+
+	while (1) {
+		if (VCOM_Receive()) {
+
+			if ((usb_buf[0] != '\r') && (us_index < (CMD_SIZE - 1))) {
+				usb_str[us_index] = usb_buf[0];
+				us_index++;
+
+			} else {
+				usb_str[us_index] = '\0';
+				us_index = 0;
+				strcpy((char *) cmd_str, (const char *) usb_str);
+				new_cmd = 1;
+
+				cmd_received = cmd_response();
+
+				if (cmd_received) {
+					VCOM_Send((uint8_t *) "OK\r\n", 4);
+				} else {
+					VCOM_Send((uint8_t *) "ERROR\r\n", 7);
+				}
+			}
+		}
+
+		if (cmd_received == 1) {
+			retrieve_log_file();
+		}
+		cmd_received = 0;
+	}
+}
+/*-------------------------------------------------*/
+
+
+static void render_home_screen(void) {
+	drawBitmapImage(0, 0, "wall1.bmp");
+}
+/*--------------------------------------------*/
+
+static void home_screen(void) {
+	uint8_t touch_event = 0;
+	uint8_t sms_event = 0;
+	uint8_t exit_homescreen = 0;
+
+	do {
+		render_home_screen();
+
+		CLOCK last;
+		last.hr = curr.hr;
+		last.min = curr.min;
+		last.sec = curr.sec;
+
+		uint8_t timeout = SCREEN_LOCK_TIMEOUT;
+
+		while (1) {
+
+			if (last.sec != curr.sec) {
+				last.sec = curr.sec;
+
+				if (timeout) {
+					--timeout;
+					LED0_Toggle();
+					delayMs(0, 30);
+					LED0_Toggle();
+				}
+			}
+
+			if (!ads7843_penirq_read()) {
+				getTouchScreen(RELEASE_ONLY);
+				touch_event = 1;
+				break;
+			}
+
+			if (mode.offline == FALSE) {
+				if (LPC_UART2 ->LSR & LSR_RDR) {
+					sms_event = 1;
+					exit_homescreen = 1;
+					break;
+				}
+			}
+		}
+
+		if ((sms_event == 0) && (touch_event == 1)) {
+			if (timeout == 0) {
+				screen_lock();
+			} else {
+				if (mode.offline == TRUE) {
+					exit_homescreen = 1;
+				}
+			}
+			touch_event = 0;
+		}
+
+	} while (!exit_homescreen);
+
+	if (sms_event) {
+		state = STATE_2;	// receive transaction details
+		panic_sms_enable = 1;
+	} else {
+		time_limit_sec = 10;
+		account_balance = 50000;
+		panic_sms_enable = 0;
+		state = STATE_5;	// customer details
+	}
+
+}
+/*--------------------------------------------*/
+/*
+ * Display two buttons and Wait for user to press one...and
+ * return the value of the button that has been pressed
+ */
+static uint32_t get_user_input(char * str1, char * str2) {
+
+	uint8_t button_touched = 0;
+
+	// Render the buttons on screen
+	drawButton(20, 70, 200, 35, &normal_font, 7, str1, 0);
+	drawButton(20, 180, 200, 35, &normal_font, 7, str2, 0);
+
+	while (1) {
+		getTouchScreen(TOUCH_ONLY);	// blocking...
+
+		if (touch.x > 20 && touch.x < 220 && touch.y > 70 && touch.y < 105) {
+			button_touched = 0;
+			drawButton(20, 70, 200, 35, &normal_font, 7, str1, 1);
+			delayMs(0, 200);
+			drawButton(20, 70, 200, 35, &normal_font, 7, str1, 0);
+			break;
+
+		} else if (touch.x > 20 && touch.x < 220 && touch.y > 180 && touch.y < 215) {
+			button_touched = 1;
+			drawButton(20, 180, 200, 35, &normal_font, 7, str2, 1);
+			delayMs(0, 200);
+			drawButton(20, 180, 200, 35, &normal_font, 7, str2, 0);
+			break;
+
+		}
+	}
+	getTouchScreen(RELEASE_ONLY);	// blocking
+
+	return button_touched;
+}
+/*--------------------------------------*/
+
+static void show_user_button(char * str) {
+	// Render the buttons on screen
+	drawButton(30, 140, 180, 30, &normal_font, 7, str, 0);
+}
+/*--------------------------------------------*/
+
+static uint8_t check_user_button(char *str) {
+	uint8_t valid_touch = 0;
+
+	if (!ads7843_penirq_read()) {
+		ads7843_read_xy();
+
+		if (touch.x > 30 && touch.x < 210 && touch.y > 140 && touch.y < 170) {
+			drawButton(30, 140, 180, 30, &normal_font, 7, str, 1);
+			delayMs(0, 200);
+			drawButton(30, 140, 180, 30, &normal_font, 7, str, 0);
+			valid_touch = 1;
+		}
+		getTouchScreen(RELEASE_ONLY);
+	}
+	return valid_touch;
+}
+/*--------------------------------------------*/
+
+static void record_fingerprint(void) {
+
+	R305_ERROR_CODE error;
+	uint8_t finger_record_id = 0;
+
+	drawFill(COLOR_BACKGROUND_DEFAULT);
+	drawString_Big(10, 10, COLOR_BLACK, &big_font, "  FINGERPRINT_RECORD");
+
+	error = r305_empty();
+
+	if (error == R305_ERR_NONE) {
+		drawString_Big(10, 40, COLOR_BLACK, &big_font, "          CLEARED");
+		delayMs(0, 2000);
+		drawString_Big(10, 40, COLOR_BLACK, &big_font, "                          ");
+
+	} else {
+		drawString_Big(10, 40, COLOR_BLACK, &big_font, "             ERROR  ");
+		MBv14_ShowError(LED0, 1000);
+	}
+
+	drawString_Big(10, 70, COLOR_BLACK, &big_font, "            ID = ");
+
+	while (1) {
+
+		show_user_button("RECORD_NOW");
+		drawString_Big(10, 240, COLOR_BLACK, &small_font, "place your finger firmly on the");
+		drawString_Big(10, 255, COLOR_BLACK, &small_font, "fingerprint module and press the");
+		drawString_Big(10, 270, COLOR_BLACK, &small_font, "record now button");
+		while (!check_user_button("RECORD_NOW"));
+
+		LED1_On();
+		error = r305_record(finger_record_id);
+
+		if (error == R305_ERR_NONE) {
+			drawNumber_Big(130, 70, COLOR_BLACK, &big_font, finger_record_id);
+			drawString_Big(10, 40, COLOR_BLACK, &big_font, "           SUCCESS");
+
+			++finger_record_id;
+
+		} else {
+			drawString_Big(10, 40, COLOR_BLACK, &big_font, "             ERROR  ");
+
+		}
+		delayMs(0, 2000);
+		drawString_Big(120, 70, COLOR_BLACK, &big_font, "       ");
+		drawString_Big(10, 40, COLOR_BLACK, &big_font, "                          ");
+
+		LED1_Off();
+
+		if (finger_record_id >= FINGER_DATABASE_SIZE_MAX) {
+			break;
+		}
+	}
+
+	drawFill(COLOR_BACKGROUND_DEFAULT);
+	drawString_Big(10, 10, COLOR_BLACK, &big_font, "  RECORD COMPLETED");
+	drawString_Big(10, 40, COLOR_BLACK, &small_font, "Restart the device in demo mode");
+
+}
+/*--------------------------------------------*/
+
+static void show_card_parameters_title(void) {
+
+	drawFill(COLOR_BACKGROUND_DEFAULT);
+	drawString_Big(10, 10, COLOR_BLACK, &big_font, "CHANGE CARD DETAIL");
+}
+/*--------------------------------------------*/
+
+static void eep_puts(uint8_t addr, uint8_t *p) {
+	 while (*p != '\0') {
+		 eep_write(addr, *p);
+		 p++;
+		 addr++;
+	 }
+	 eep_write(addr, '\0');
+}
+/*--------------------------------------------*/
+
+static void eep_gets(uint8_t addr, uint8_t *p) {
+	uint8_t data;
+	do {
+		data = eep_read(addr);
+		*p = data;
+		p++;
+		addr++;
+	} while (data != '\0');
+	*p = '\0';
+}
+/*--------------------------------------------*/
+
+static void record_card_parameters(void) {
+	show_card_parameters_title();
+
+	show_user_button("Enter_Name");
+	while (!check_user_button("Enter_Name"));
+
+	char *buf;
+    buf = alphaShowDialogue();
+
+    drawFill(COLOR_BACKGROUND_DEFAULT);
+	drawString_Big(10, 10, COLOR_BLACK, &big_font, buf);
+	eep_puts(1, (uint8_t *) buf);
+
+	show_user_button("Enter_ID");
+	while (!check_user_button("Enter_ID"));
+
+    uint32_t cust_id = 0;
+	do {
+		buf = alphaShowDialogue();
+		cust_id = (uint32_t) atoi((const char *) buf);
+	} while ((cust_id == 0) || (cust_id >= FINGER_DATABASE_SIZE_MAX));
+
+    drawFill(COLOR_BACKGROUND_DEFAULT);
+	drawNumberLong_Big(10, 10, COLOR_BLACK, &big_font, cust_id);
+	drawString_Big(10, 100, COLOR_BLACK, &big_font, "PARAMETERS SUCCESSFULLY");
+	drawString_Big(10, 130, COLOR_BLACK, &big_font, "        SAVED IN EEPROM");
+	eep_puts(21, (uint8_t *) buf);
+
+	if (mode.offline == TRUE) {
+		offline_customer = cust_id;
+	}
+
+	delayMs(0, 2000);
+	drawFill(COLOR_BACKGROUND_DEFAULT);
+
+	state = STATE_1;	// go to home screen
+}
+/*--------------------------------------------*/
+
+static void show_customer_details_from_server(void) {
+
+	drawString_Big(10, 100, COLOR_BLACK, &big_font, "Customer Name");
+	drawString_Big(10, 160, COLOR_BLACK, &big_font, "Customer ID");
+	drawString_Big(10, 220, COLOR_BLACK, &big_font, "OTP Received");
+	drawString_Big(10, 280, COLOR_BLACK, &big_font, "Account Balance");
+
+	drawString_Big(10, 120, COLOR_RED, &big_font, (char *) rx_name_buf);
+	drawString_Big(10, 180, COLOR_RED, &big_font, (char *) rx_id_buf);
+	drawString_Big(10, 240, COLOR_RED, &big_font, (char *) rx_otp_buf);
+	drawString_Big(10, 300, COLOR_RED, &big_font, (char *) rx_acc_bal_buf);
+}
+/*--------------------------------------------*/
+
+static void receive_transaction_details(void) {
+	char *p;
+
+	while (gsm_busy);
+	gsm_busy = 1;
+	LED0_On();
+
+	if (gsm_receive_sms((uint8_t *) bank_server_no)) {
+		buzzer_blip();
+
+		/*
+		 * sms format:		$Ruralbank#customer_name#customer_id#OTP_password#account_balance$
+		 */
+		/* example string:  $Ruralbank#name#1#1F3C7A6#50000$ */
+
+		if (strncmp((const char *) sms_msg, "$Ruralbank#", 11) == 0) {
+			p = strchr((const char *) sms_msg, '#');
+			p++;
+
+			/* name */
+			int i = 0;
+			while (*p != '#') {
+				rx_name_buf[i] = *p;
+				i++;
+				p++;
+			}
+			rx_name_buf[i] = '\0';
+			p++;
+
+			/* id */
+			rx_id_buf[0] = *p;
+			rx_id_buf[1] = '\0';
+
+			p+=2;
+
+			/* otp */
+			i = 0;
+			while (*p != '#') {
+				rx_otp_buf[i] = *p;
+				i++;
+				p++;
+			}
+			rx_otp_buf[i] = '\0';
+			p++;
+
+
+			/* account balance */
+			i = 0;
+			while (*p != '$') {
+				rx_acc_bal_buf[i] = *p;
+				i++;
+				p++;
+			}
+			rx_acc_bal_buf[i] = '\0';
+			account_balance = (uint32_t) atoi((const char *) rx_acc_bal_buf);
+
+			drawFill(COLOR_BACKGROUND_DEFAULT);
+
+			drawString_Big(10, 10, COLOR_BLACK, &big_font, "NEW TRANSACTION SMS");
+			drawString_Big(10, 40, COLOR_BLACK, &big_font, "           RECEIVED");
+
+			show_customer_details_from_server();
+			delayMs(0, 5000);
+
+			strcpy((char *) ack_sms, "Transaction on ID: ");
+			strcat((char *) ack_sms, (const char *) rx_id_buf);
+			strcat((char *) ack_sms, " has just begun");
+			gsm_send_sms((uint8_t *) bank_server_no, (uint8_t *) ack_sms);
+
+			state = STATE_3;
+
+		} else {
+			state = STATE_1;
+
+		}
+
+		delayMs(0, 5000);
+		gsm_init(GSM_PORT);
+
+	}
+	LED0_Off();
+	gsm_busy = 0;
+}
+/*--------------------------------------------*/
+
+static void draw_back_button(uint16_t color) {
+	drawArrow(10, 305, 10, DRAW_DIRECTION_LEFT, color);
+}
+/*--------------------------------------------*/
+
+static uint8_t check_back_button(void) {
+	uint8_t touch_status = 0;
+
+	if (!ads7843_penirq_read()) {
+		ads7843_read_xy();
+		if (touch.x > 0 && touch.x < 30 && touch.y > 290) {
+			touch_status = 1;
+			getTouchScreen(RELEASE_ONLY);
+		}
+	}
+
+	return touch_status;
+}
+/*--------------------------------------------*/
+
+static void cancel_transaction(uint8_t * cancel_str) {
+	while (gsm_busy);
+	gsm_busy = 1;
+	LED0_On();
+	buzzer_on();
+
+	strcpy((char *) ack_sms, "The transaction on ID: ");
+	strcat((char *) ack_sms, (const char *) rx_id_buf);
+	strcat((char *) ack_sms, " has been cancelled. ");
+	strcat((char *) ack_sms, (const char *) cancel_str);
+	gsm_send_sms((uint8_t *) bank_server_no, (uint8_t *) ack_sms);
+
+	delayMs(0, 5000);
+	gsm_init(GSM_PORT);
+
+	LED0_Off();
+	buzzer_off();
+	gsm_busy = 0;
+}
+/*--------------------------------------------*/
+
+static void success_transaction(void) {
+	while (gsm_busy);
+	gsm_busy = 1;
+	LED0_On();
+
+	strcpy((char *) ack_sms, "The transaction on ID: ");
+	strcat((char *) ack_sms, (const char *) rx_id_buf);
+	strcat((char *) ack_sms, " has been successfully completed.");
+	strcat((char *) ack_sms, " Account balance = ");
+	strcat((char *) ack_sms, rx_acc_bal_buf);
+	strcat((char *) ack_sms, ". Transaction Time = ");
+	strcat((char *) ack_sms, time_buf);
+	gsm_send_sms((uint8_t *) bank_server_no, (uint8_t *) ack_sms);
+
+	delayMs(0, 5000);
+	gsm_init(GSM_PORT);
+
+	LED0_Off();
+	gsm_busy = 0;
+}
+/*--------------------------------------------*/
+
+static void enable_time_limit(void) {
+
+	drawFill(COLOR_BACKGROUND_DEFAULT);
+	draw_back_button(COLOR_BLACK);
+
+	drawString_Big(10, 10, COLOR_BLACK, &big_font, "TIME LIMIT ENABLED");
+	drawString_Big(10, 60, COLOR_BLACK, &small_font, "This transaction should be completed");
+	drawString_Big(10, 72, COLOR_BLACK, &small_font, "within the next 60 seconds");
+
+	time_limit_sec = 60;
+	time_limit_enable = 1;
+
+	while (1) {
+		if (check_back_button()) {
+			state = STATE_4;
+			break;
+		}
+	}
+}
+/*--------------------------------------------*/
+
+static uint32_t get_distance_moved(GPS_LOCATION curr_loc, GPS_LOCATION prev_loc) {
+
+	uint32_t latitude_diff = 0;
+	uint32_t longitude_diff = 0;
+	uint32_t lat_long_sum = 0;
+
+	if (curr_loc.lat > prev_loc.lat) {
+		latitude_diff = curr_loc.lat - prev_loc.lat;
+	} else if (curr_loc.lat < prev_loc.lat) {
+		latitude_diff = prev_loc.lat - curr_loc.lat;
+	} else
+		latitude_diff = 0;
+
+	if (curr_loc.lon > prev_loc.lon) {
+		longitude_diff = curr_loc.lon - prev_loc.lon;
+	} else if (curr_loc.lon < prev_loc.lon) {
+		longitude_diff = prev_loc.lon - curr_loc.lon;
+	} else
+		longitude_diff = 0;
+
+	lat_long_sum = latitude_diff + longitude_diff;
+
+	return lat_long_sum / 10;
+}
+/*-------------------------------------------------*/
+
+static void enable_distance_limit(void) {
+	if (mode.outdoor == FALSE) {
+		state = STATE_5;
+		return;
+	}
+	time_limit_enable = 0;	// pass time limit feature temporarily
+
+	dist_limit_sec = 60;
+	dist_limit_enable = 1;
+
+	GPS_LOCATION curr_loc, prev_loc;
+	uint32_t distance_moved;
+
+	drawFill(COLOR_BACKGROUND_DEFAULT);
+	draw_back_button(COLOR_BLACK);
+
+	drawString_Big(10, 10, COLOR_BLACK, &big_font, "DIST LIMIT ENABLED");
+	drawString_Big(10, 60, COLOR_BLACK, &small_font, "This transaction should be completed");
+	drawString_Big(10, 72, COLOR_BLACK, &small_font, "within a 15m radius distance");
+	drawString_Big(10, 140, COLOR_BLACK, &big_font, "Distance:");
+
+	while(!BoardKey1);
+	BoardKey1 = 0;
+	LED0_On();
+
+	// take the reference gps location
+	gps_getDataAccurate(2);
+	prev_loc.lat = gps_latitude;
+	prev_loc.lon = gps_longitude;
+
+	LED0_Off();
+
+	while (1) {
+
+		gps_getDataAccurate(1);
+		curr_loc.lat = gps_latitude;
+		curr_loc.lon = gps_longitude;
+
+		LED0_On();
+		buzzer_blip();
+		LED0_Off();
+
+		distance_moved = get_distance_moved(curr_loc, prev_loc);
+		drawNumberLong(120, 140, COLOR_RED, &normal_font, distance_moved);
+
+		if (distance_moved > 12) {
+			drawFill(COLOR_RED);
+			cancel_transaction((uint8_t *) "Distance limit is crossed");
+			state = STATE_1;
+			return;
+		}
+
+		if (dist_limit_sec == 0) {
+			dist_limit_enable = 0;
+			state = STATE_5;
+			break;
+		}
+	}
+}
+/*--------------------------------------------*/
+
+static void log_transaction(uint8_t log_time, char * buf) {
+	memset(line_buf, '\0', 64);
+	if (log_time) {
+		get_time();
+		strcpy(line_buf, (const char *) time_buf);
+		strcat(line_buf, " >> ");
+		strcat(line_buf, (const char *) buf);
+	} else {
+		strcpy(line_buf, (const char *) buf);
+	}
+	file_record(line_buf, sizeof(line_buf), "log.txt", 1);
+
+	++line_cnt;
+	itoa((unsigned int) line_cnt, cnt_buf, 10);
+	strcat(cnt_buf, (const char *) "\0");
+	file_record(cnt_buf, sizeof(cnt_buf), "cnt.txt", 0);
+}
+/*--------------------------------------------*/
+
+static void gather_customer_details(void) {
+	time_limit_enable = 1;
+
+	drawFill(COLOR_MAGENTA);
+	show_user_button("BEGIN_TRANSACTION");
+	while (!check_user_button("BEGIN_TRANSACTION"));
+
+	/* check time limit for this transaction */
+	if (time_limit_sec == 0) {
+		drawFill(COLOR_RED);
+		if (mode.offline == FALSE) {
+			cancel_transaction((uint8_t *) "Time limit is crossed");
+		} else {
+			log_transaction(1, "Time limit is crossed");
+			delayMs(0, 1000);
+		}
+		state = STATE_1;
+		return;
+	}
+	time_limit_enable = 0;
+
+	if (mode.offline == TRUE) {
+		state = STATE_6;
+		return;
+	}
+	drawFill(COLOR_BACKGROUND_DEFAULT);
+	drawString_Big(10, 10, COLOR_BLACK, &big_font, "     CUSTOMER DETAILS");
+	show_customer_details_from_server();
+
+	delayMs(0, 5000);
+
+	drawFill(COLOR_SEA_GREEN_1);
+	uint32_t bc_input = get_user_input("CANCEL", "PROCEED");
+	if (bc_input == 0) {	// cancel
+		drawFill(COLOR_RED);
+		cancel_transaction((uint8_t *) "BC is not interested.");
+		state = STATE_1;
+
+	} else {
+		state = STATE_6;
+	}
+}
+/*--------------------------------------------*/
+
+static void show_fp_menu(void) {
+	drawFill(COLOR_BACKGROUND_DEFAULT);
+	drawString_Big(10, 10, COLOR_BLACK, &big_font, "  FINGERPRINT VERIFY");
+	drawString_Big(10, 240, COLOR_BLACK, &small_font, "place your finger firmly on the");
+	drawString_Big(10, 255, COLOR_BLACK, &small_font, "fingerprint module and press the");
+	drawString_Big(10, 270, COLOR_BLACK, &small_font, "button above");
+}
+/*--------------------------------------------*/
+
+static void show_fp_error(void) {
+	buzzer_on();
+	drawFill(COLOR_RED);
+	drawString_Big(40, 10, COLOR_BLACK, &big_font, "FINGERPRINT_ERROR");
+	delayMs(0, 2000);
+	buzzer_off();
+}
+/*--------------------------------------------*/
+
+static void fingerprint_verification(void) {
+
+	R305_ERROR_CODE error;
+	uint16_t finger_id;
+	uint8_t unmatch_cnt = 0;
+
+	/* Verify fingerprint of BC person */
+	while (1) {
+		show_fp_menu();
+		show_user_button("BC_FINGER");
+		while (!check_user_button("BC_FINGER"));
+
+		error = r305_verify(&finger_id);
+		if ((error == R305_ERR_NONE) && (finger_id == 0)) {
+			break;
+		} else {
+			if ((error == R305_ERR_FINGER_NOT_PRESENT) || (error == R305_ERR_FINGER_INVALID_IMAGE)) {
+				show_fp_error();
+			} else if (error == R305_ERR_FINGER_NOT_MATCHED) {
+				if (++unmatch_cnt > 2) {
+					unmatch_cnt = 0;
+					drawFill(COLOR_RED);
+					if (mode.offline == FALSE) {
+						cancel_transaction((uint8_t *) "BC fingerprint does not match.");
+					} else {
+						log_transaction(1, "BC fingerprint does not match.");
+						delayMs(0, 1000);
+					}
+					state = STATE_1;
+					return;
+				}
+			}
+		}
+	}
+
+	buzzer_blip();
+	unmatch_cnt = 0;
+
+	uint16_t rx_finger_id = 0;
+	if (mode.offline == TRUE) {
+		rx_finger_id = offline_customer;
+	} else {
+		rx_finger_id = (uint16_t) atoi((const char *) rx_id_buf);
+	}
+
+	/* Verify fingerprint of the customer */
+	while (1) {
+		show_fp_menu();
+		show_user_button("CUSTOMER_FINGER");
+		while (!check_user_button("CUSTOMER_FINGER"));
+
+		error = r305_verify(&finger_id);
+		if ((error == R305_ERR_NONE) && (finger_id == rx_finger_id)) {
+			break;
+		} else {
+			if ((error == R305_ERR_FINGER_NOT_PRESENT) || (error == R305_ERR_FINGER_INVALID_IMAGE)) {
+				show_fp_error();
+			} else if (error == R305_ERR_FINGER_NOT_MATCHED) {
+				if (++unmatch_cnt > 2) {
+					unmatch_cnt = 0;
+					drawFill(COLOR_RED);
+					if (mode.offline == FALSE) {
+						cancel_transaction((uint8_t *) "Customer fingerprint does not match.");
+					} else {
+						log_transaction(1, "Customer fingerprint does not match.");
+						delayMs(0, 1000);
+					}
+					state = STATE_1;
+					return;
+				}
+			}
+		}
+	}
+
+	buzzer_blip();
+	unmatch_cnt = 0;
+
+	state = STATE_7;
+
+}
+/*--------------------------------------------*/
+
+static void show_sc_menu(void) {
+	drawFill(COLOR_BACKGROUND_DEFAULT);
+	drawString_Big(10, 10, COLOR_BLACK, &big_font, "    SMARTCARD VERIFY");
+	drawString_Big(10, 240, COLOR_BLACK, &small_font, "place customer smartcard, press");
+	drawString_Big(10, 255, COLOR_BLACK, &small_font, "the button above and enter 4-pin");
+	drawString_Big(10, 270, COLOR_BLACK, &small_font, "secret key");
+}
+/*--------------------------------------------*/
+
+static void show_customer_details_from_card(void) {
+
+	drawString_Big(10, 100, COLOR_BLACK, &big_font, "Customer Name");
+	drawString_Big(10, 160, COLOR_BLACK, &big_font, "Customer ID");
+
+	drawString_Big(10, 120, COLOR_RED, &big_font, (char *) card_name_buf);
+	drawString_Big(10, 180, COLOR_RED, &big_font, (char *) card_id_buf);
+}
+/*--------------------------------------------*/
+
+static uint8_t pin_verification(uint8_t * pin_str) {
+	uint8_t unmatch_cnt = 0;
+
+	while (1) {
+		char *buf;
+	    buf = alphaShowDialogue();
+	    if (strcmp((const char *) buf, (const char *) pin_str) == 0) {
+	    	break;
+	    } else {
+			if (++unmatch_cnt > 2) {
+				unmatch_cnt = 0;
+				return 0;
+			}
+		}
+	}
+	buzzer_blip();
+	return 1;
+}
+/*--------------------------------------------*/
+
+static void smartcard_verification(void) {
+
+	show_sc_menu();
+	show_user_button("BC_4-PIN");
+	while (!check_user_button("BC_4-PIN"));
+
+	if (pin_verification((uint8_t *) "1234") == 0) {
+		drawFill(COLOR_RED);
+		if (mode.offline == FALSE) {
+			cancel_transaction((uint8_t *) "BC 4-PIN does not match.");
+		} else {
+			log_transaction(1, "BC 4-PIN does not match.");
+			delayMs(0, 1000);
+		}
+		state = STATE_1;
+		return;
+	}
+
+	eep_gets(1, (uint8_t *) card_name_buf);
+	eep_gets(21, (uint8_t *) card_id_buf);
+
+	drawFill(COLOR_BACKGROUND_DEFAULT);
+	drawString_Big(10, 10, COLOR_BLACK, &big_font, "    CUSTOMER DETAILS");
+	drawString_Big(10, 40, COLOR_BLACK, &big_font, "             ON CARD");
+	show_customer_details_from_card();
+
+	delayMs(0, 5000);
+
+	if (mode.offline == FALSE) {
+		uint8_t customer_matched = 0;
+	    if (strcmp((const char *) card_name_buf, (const char *) rx_name_buf) == 0) {
+	    	if (strcmp((const char *) card_id_buf, (const char *) rx_id_buf) == 0) {
+	    		customer_matched = 1;
+	    	}
+	    }
+	    if (customer_matched == 0) {
+			drawFill(COLOR_RED);
+			cancel_transaction((uint8_t *) "Customer details on card does not match.");
+			state = STATE_1;
+			return;
+		}
+	}
+    state = STATE_8;
+}
+/*--------------------------------------------*/
+
+static void money_transaction(void) {
+
+	drawFill(COLOR_BACKGROUND_DEFAULT);
+	drawString_Big(10, 10, COLOR_BLACK, &big_font, "   MONEY TRANSACTION");
+
+	show_user_button("CUSTOMER_4-PIN");
+	while (!check_user_button("CUSTOMER_4-PIN"));
+
+	if (pin_verification((uint8_t *) "4321") == 0) {
+		drawFill(COLOR_RED);
+		if (mode.offline == FALSE) {
+			cancel_transaction((uint8_t *) "CUSTOMER 4-PIN does not match.");
+		} else {
+			log_transaction(1, "CUSTOMER 4-PIN does not match.");
+			delayMs(0, 1000);
+		}
+		state = STATE_1;
+		return;
+	}
+
+	drawFill(COLOR_DEEP_PINK_1);
+	uint32_t customer_input = get_user_input("WITHDRAWAL", "DEPOSIT");
+
+	drawFill(COLOR_BACKGROUND_DEFAULT);
+	drawString_Big(10, 10, COLOR_BLACK, &big_font, "   MONEY TRANSACTION");
+	show_user_button("ENTER_AMOUNT");
+	while (!check_user_button("ENTER AMOUNT"));
+
+    uint32_t amount = 0;
+	char *buf;
+	do {
+		buf = alphaShowDialogue();
+		amount = (uint32_t) atoi((const char *) buf);
+	} while ((amount == 0) || (amount > account_balance));
+
+	drawFill(COLOR_BACKGROUND_DEFAULT);
+	drawString_Big(10, 10, COLOR_BLACK, &big_font, "   MONEY TRANSACTION");
+
+	if (customer_input == WITHDRAWAL) {
+		show_user_button("CUSTOMER_4-PIN");
+		while (!check_user_button("CUSTOMER_4-PIN"));
+
+		if (pin_verification((uint8_t *) "4321") == 0) { // customer should re-enter the pin
+			drawFill(COLOR_RED);
+			if (mode.offline == FALSE) {
+				cancel_transaction((uint8_t *) "CUSTOMER 4-PIN does not match.");
+			} else {
+				log_transaction(1, "CUSTOMER 4-PIN does not match.");
+				delayMs(0, 1000);
+			}
+			state = STATE_1;
+			return;
+		}
+		account_balance -= amount;
+
+	} else {	// deposit
+		show_user_button("BC_4-PIN");
+		while (!check_user_button("BC_4-PIN"));
+
+		if (pin_verification((uint8_t *) "1234") == 0) {	// BC should re-enter the pin
+			drawFill(COLOR_RED);
+			if (mode.offline == FALSE) {
+				cancel_transaction((uint8_t *) "BC 4-PIN does not match.");
+			} else {
+				log_transaction(1, "BC 4-PIN does not match.");
+				delayMs(0, 1000);
+			}
+			state = STATE_1;
+			return;
+		}
+		account_balance += amount;
+	}
+
+	drawFill(COLOR_BACKGROUND_DEFAULT);
+	drawString_Big(10, 10, COLOR_BLACK, &big_font, "   MONEY TRANSACTION");
+
+	show_user_button("AMT_COLLECTED");
+	while (!check_user_button("AMT_COLLECTED"));
+
+	buzzer_blip();
+	drawFill(COLOR_BACKGROUND_DEFAULT);
+	drawString_Big(10, 10, COLOR_BLACK, &big_font, "   MONEY TRANSACTION");
+	drawString_Big(10, 40, COLOR_BLACK, &big_font, "            COMPLETE");
+
+	get_time();
+	drawString_Big(40, 100, COLOR_BLACK, &big_font, time_buf);
+
+	uitoa(account_balance, rx_acc_bal_buf, 10);
+	if (mode.offline == FALSE) {
+		success_transaction();	// send transaction complete sms to server
+
+	} else {
+		strcpy(rx_name_buf, (const char *) card_name_buf);
+		strcpy(rx_id_buf, (const char *) card_id_buf);
+
+		log_transaction(0, "Transaction Time:");
+		log_transaction(0, time_buf);
+
+		log_transaction(0, "Customer Name:");
+		log_transaction(0, rx_name_buf);
+
+		log_transaction(0, "Customer ID:");
+		log_transaction(0, rx_id_buf);
+
+		log_transaction(0, "Account Bal:");
+		log_transaction(0, rx_acc_bal_buf);
+	}
+	state = STATE_9;
+}
+/*--------------------------------------------*/
+
+static void print_transaction(void) {
+
+	suart_puts(TP_PORT, (uint8_t *) "######################\r\n");
+	delayMs(0, TP_DELAY);
+	suart_puts(TP_PORT, (uint8_t *) "       RURALBANK      \r\n");
+	delayMs(0, TP_DELAY);
+	suart_puts(TP_PORT, (uint8_t *) "######################\r\n");
+	delayMs(0, TP_DELAY);
+	suart_puts(TP_PORT, (uint8_t *) "\r\n");
+
+
+	suart_puts(TP_PORT, (uint8_t *) "Transaction Time:\r\n");
+	delayMs(0, TP_DELAY);
+	suart_puts(TP_PORT, (uint8_t *)time_buf);
+	suart_puts(TP_PORT, (uint8_t *) "\r\n\r\n");
+	delayMs(0, TP_DELAY);
+
+
+	suart_puts(TP_PORT, (uint8_t *) "Customer Name:\r\n");
+	delayMs(0, TP_DELAY);
+	suart_puts(TP_PORT, (uint8_t *)rx_name_buf);
+	suart_puts(TP_PORT, (uint8_t *) "\r\n\r\n");
+	delayMs(0, TP_DELAY);
+
+
+	suart_puts(TP_PORT, (uint8_t *) "Customer ID:\r\n");
+	delayMs(0, TP_DELAY);
+	suart_puts(TP_PORT, (uint8_t *)rx_id_buf);
+	suart_puts(TP_PORT, (uint8_t *) "\r\n\r\n");
+	delayMs(0, TP_DELAY);
+
+	suart_puts(TP_PORT, (uint8_t *) "Account Bal:\r\n");
+	delayMs(0, TP_DELAY);
+	suart_puts(TP_PORT, (uint8_t *) rx_acc_bal_buf);
+	suart_puts(TP_PORT, (uint8_t *) "\r\n\r\n");
+
+	suart_puts(TP_PORT, (uint8_t *) "######################\r\n\r\n\r\n\r\n");
+	delayMs(0, TP_DELAY);
+
+	if (mode.offline == TRUE) {
+		state = STATE_1;
+	} else {
+		state = STATE_0;
+	}
+
+}
+/*--------------------------------------------*/
+
+
+int main(void) {
+
+	/* Initialize Board Peripherals */
+	MBv14_BoardInit(0);
+
+
+	/* Initialize Project Peripherals */
+	peripheral_init();
+
+
+
+	/* Application Starts... */
+
+	drawFill(COLOR_STEEL_BLUE_1);
+	mode.config = get_user_input("DEMO", "CONFIG");
+
+	if (mode.config == TRUE) {	// config mode
+		drawFill(COLOR_BACKGROUND_DEFAULT);
+
+		record_fingerprint();
+
+		while (1);
+
+	} else if (mode.config == FALSE) {	// demo mode
+
+		drawFill(COLOR_STEEL_BLUE_1);
+		mode.viewlog = get_user_input("RECORD", "RETRIEVE");
+
+		if (mode.viewlog) {
+			file_create("log.txt", FA_OPEN_EXISTING | FA_READ);
+			file_create("cnt.txt", FA_OPEN_EXISTING | FA_READ);
+			usb_control();
+		} else {
+			file_create("log.txt", FA_CREATE_ALWAYS | FA_WRITE);
+			file_create("cnt.txt", FA_CREATE_ALWAYS | FA_WRITE);
+		}
+
+		drawFill(COLOR_STEEL_BLUE_1);
+		mode.offline = get_user_input("ONLINE", "OFFLINE");
+
+		drawFill(COLOR_STEEL_BLUE_1);
+		mode.outdoor = get_user_input("INDOOR", "OUTDOOR");
+
+
+		while (1) {
+
+			switch (state) {
+
+			case STATE_0:
+				record_card_parameters();
+				break;
+
+			case STATE_1:
+				home_screen();
+				break;
+
+			case STATE_2:
+				receive_transaction_details();
+				break;
+
+			case STATE_3:
+				enable_time_limit();
+				break;
+
+			case STATE_4:
+				enable_distance_limit();
+				break;
+
+			case STATE_5:
+				gather_customer_details();
+				break;
+
+			case STATE_6:
+				fingerprint_verification();
+				break;
+
+			case STATE_7:
+				smartcard_verification();
+				break;
+
+			case STATE_8:
+				money_transaction();
+				break;
+
+			case STATE_9:
+				print_transaction();
+				break;
+
+			}
+
+		}
+	}
+
+	return 0;
+}
+/*--------------------------------------------*/
+
